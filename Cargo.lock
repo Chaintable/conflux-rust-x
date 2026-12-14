@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-config"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-addr",
  "cfx-executor",
@@ -2122,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-debank-pipeline"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-mallocator-utils"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "axum",
  "cfg-if 1.0.0",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-parity-trace-types"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-bytes",
  "cfx-internal-common",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-builder"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-primitives",
  "blockgen",
@@ -2332,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-cfx-api"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-rpc-cfx-types",
  "cfx-rpc-eth-types",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-cfx-impl"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "async-trait",
  "bigdecimal",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-cfx-types"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "bls-signatures",
  "cfx-addr",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-common-impl"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-parity-trace-types",
  "cfx-rpc-eth-types",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-eth-api"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-trace",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-eth-impl"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-trace",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-eth-types"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-rpc-types",
  "alloy-rpc-types-trace",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-middlewares"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "cfx-rpc-utils",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-primitives"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "rustc-hex",
  "serde",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-utils"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types",
@@ -2643,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-tasks"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "auto_impl",
  "dyn-clone",
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-util-macros"
-version = "3.1.1"
+version = "3.2.0"
 
 [[package]]
 name = "cfx-vm-interpreter"
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "cfxcore"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-rpc-types-trace",
  "anyhow",
@@ -2837,14 +2837,14 @@ dependencies = [
 
 [[package]]
 name = "cfxcore-errors"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "cfxcore-pow"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-parameters",
  "cfx-types",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "cfxcore-types"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-bytes",
  "cfx-execute-helper",
@@ -3076,7 +3076,7 @@ checksum = "f46ad14479a25103f283c0f10005961cf086d8dc42205bb44c46ac563475dca6"
 
 [[package]]
 name = "client"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "app_dirs",
  "blockgen",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "conflux"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "bls-signatures",
  "cfx-execute-helper",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "eest_types"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "cfx-rpc-primitives",
  "cfx-types",
@@ -4337,7 +4337,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "778e2ac28f6c47af28e4907f13ffd1e1ddbd400980a9abd7c8df189bf578a5ad"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "geth-tracer"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-primitives",
  "alloy-primitives-wrapper",
@@ -5233,7 +5233,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.1",
+ "socket2 0.6.5",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -6003,9 +6003,9 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "libc"
-version = "0.2.178"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37c93d8daa9d8a012fd8ab92f088405fb202ea0b6ab73ee2482ae66af4f42091"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libflate"
@@ -6441,14 +6441,14 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.0.4"
+version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78bed444cc8a2160f01cbcf811ef18cac863ad68ae8ca62092e8db51d51c761c"
+checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
  "log",
  "wasi 0.11.0+wasi-snapshot-preview1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8448,7 +8448,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.9.4",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8907,7 +8907,7 @@ dependencies = [
 
 [[package]]
 name = "serde-utils"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "alloy-primitives",
  "cfx-types",
@@ -9298,12 +9298,12 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.6.1"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17129e116933cf371d018bb80ae557e889637989d8638274fb25622827b03881"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9664,7 +9664,7 @@ dependencies = [
  "getrandom 0.3.2",
  "once_cell",
  "rustix 1.0.8",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9885,9 +9885,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.48.0"
+version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff360e02eab121e0bc37a2d3b4d4dc622e6eda3a8e5253d5435ecf5bd4c68408"
+checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
  "bytes",
  "libc",
@@ -9895,16 +9895,16 @@ dependencies = [
  "parking_lot 0.12.1",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.1",
+ "socket2 0.6.5",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "tokio-macros"
-version = "2.6.0"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af407857209536a95c8e56f8231ef2c2e2aff839b22e07a1ffcbc617e9db9fa5"
+checksum = "385a6cb71ab9ab790c5fe8d67f1645e6c450a7ce006a33de03daa956cf70a496"
 dependencies = [
  "proc-macro2",
  "quote",

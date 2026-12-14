@@ -101,7 +101,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.1.1"
+version = "3.2.0"
 authors = ["Conflux Network"]
 description = "A rust implementation of the Conflux-Protocol"
 documentation = "https://doc.confluxnetwork.org"
@@ -277,7 +277,8 @@ tower = "0.5"
 tower-http = "0.6"
 
 # async
-tokio = "1.48"
+# Patched for RUSTSEC-2026-0386 (AsyncFd I/O safety).
+tokio = "1.53.3"
 aws-config = "1"
 aws-sdk-s3 = "1"
 rdkafka = "0.37"
