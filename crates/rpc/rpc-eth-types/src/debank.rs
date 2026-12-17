@@ -9,8 +9,9 @@ use cfx_rpc_primitives::Bytes;
 use cfx_types::{H160, H256, U256};
 use md5::{Digest as Md5Digest, Md5};
 use num_bigint::BigUint;
+use rlp::{Decodable, DecoderError, Encodable, Rlp, RlpStream};
 use rlp_derive::{RlpDecodable, RlpEncodable};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use sha1::Sha1;
 
 /// State changes of a block, keyed by hashed addresses and slots.
@@ -37,10 +38,30 @@ pub struct NewAccount {
     pub code_hash: H256,
 }
 
-#[derive(Debug, Clone, PartialEq, RlpEncodable, RlpDecodable)]
+/// The RLP impls are written by hand: the derive macros encode `Vec<u8>` as a
+/// list of bytes, and readers of the pipeline expect a byte string.
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewCode {
     pub code_hash: H256,
     pub code: Vec<u8>,
+}
+
+impl Encodable for NewCode {
+    fn rlp_append(&self, s: &mut RlpStream) {
+        s.begin_list(2).append(&self.code_hash).append(&self.code);
+    }
+}
+
+impl Decodable for NewCode {
+    fn decode(rlp: &Rlp) -> Result<Self, DecoderError> {
+        if rlp.item_count()? != 2 {
+            return Err(DecoderError::RlpIncorrectListLen);
+        }
+        Ok(Self {
+            code_hash: rlp.val_at(0)?,
+            code: rlp.val_at(1)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, RlpEncodable, RlpDecodable)]
@@ -146,7 +167,7 @@ pub struct BlockFile {
 }
 
 /// Matches Go `types.BlockValidation`, uploaded next to the block file.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BlockValidation {
     pub validation_hash: i64,
     pub is_fork: bool,
@@ -291,5 +312,17 @@ mod tests {
         };
         let encoded = rlp::encode(&diff);
         assert_eq!(rlp::decode::<BlockStorageDiff>(&encoded).unwrap(), diff);
+    }
+
+    #[test]
+    fn new_code_is_encoded_as_byte_string() {
+        let code = NewCode {
+            code_hash: H256::repeat_byte(4),
+            code: vec![0x60, 0x80, 0x00],
+        };
+        let mut expected = vec![0xc0 + 33 + 4, 0xa0];
+        expected.extend([4; 32]);
+        expected.extend([0x83, 0x60, 0x80, 0x00]);
+        assert_eq!(rlp::encode(&code), expected);
     }
 }
