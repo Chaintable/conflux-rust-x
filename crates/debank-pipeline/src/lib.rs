@@ -20,7 +20,7 @@ use log::{info, warn};
 use parking_lot::Mutex;
 
 use crate::{
-    chain::AnnouncedChain,
+    chain::{AnnouncedChain, BlockContext},
     spool::{Spool, SpoolRecord},
     uploader::{gzip, UploadConfig, Uploader},
 };
@@ -43,12 +43,13 @@ pub struct PipelineConfig {
 pub struct DebankPipeline {
     config: PipelineConfig,
     spool: Arc<Spool>,
-    chain: Arc<Mutex<AnnouncedChain>>,
+    /// The canonical chain including the blocks that are still in the spool.
+    produced: Mutex<AnnouncedChain>,
 }
 
 impl DebankPipeline {
-    /// Opens the spool and starts the uploader, after the announced chain is
-    /// restored from Kafka.
+    /// Opens the spool and starts the uploader, after the canonical chain is
+    /// restored.
     pub fn start(config: PipelineConfig) -> Result<Arc<Self>, String> {
         let spool = Arc::new(Spool::open(&config.spool_dir)?);
         let chain = Arc::new(Mutex::new(AnnouncedChain::new(
@@ -61,7 +62,7 @@ impl DebankPipeline {
             format!("{}/{}", config.chain_id, config.version)
         };
 
-        match config.upload.clone() {
+        let produced = match config.upload.clone() {
             Some(upload) => {
                 if upload.kafka.is_none() {
                     warn!(
@@ -84,52 +85,69 @@ impl DebankPipeline {
                                 .expect("tokio runtime");
                         runtime.block_on(async move {
                             let uploader = match Uploader::new(
-                                spool, chain, upload, prefix,
+                                spool.clone(),
+                                chain.clone(),
+                                upload,
+                                prefix,
                             )
                             .await
-                            .and_then(|u| {
-                                u.resume_from_kafka(max_messages).map(|_| u)
-                            }) {
+                            .and_then(|u| u.resume(max_messages).map(|_| u))
+                            {
                                 Ok(u) => u,
                                 Err(e) => {
                                     let _ = ready_tx.send(Err(e));
                                     return;
                                 }
                             };
-                            let _ = ready_tx.send(Ok(()));
-                            uploader.run().await;
+                            let produced =
+                                with_pending(chain.lock().clone(), &spool);
+                            let failed = produced.is_err();
+                            let _ = ready_tx.send(produced);
+                            if !failed {
+                                uploader.run().await;
+                            }
                         })
                     })
                     .map_err(|e| format!("spawn uploader: {}", e))?;
                 ready_rx
                     .recv()
-                    .map_err(|_| "uploader exited".to_string())??;
+                    .map_err(|_| "uploader exited".to_string())??
             }
-            None => warn!(
-                "debank pipeline: no S3/Kafka configured, produced blocks \
-                 stay in {:?}",
-                config.spool_dir
-            ),
-        }
+            None => {
+                warn!(
+                    "debank pipeline: no S3/Kafka configured, produced blocks \
+                     stay in {:?}",
+                    config.spool_dir
+                );
+                with_pending(chain.lock().clone(), &spool)?
+            }
+        };
         info!("debank pipeline started: {:?}", config);
         Ok(Arc::new(Self {
             config,
             spool,
-            chain,
+            produced: Mutex::new(produced),
         }))
     }
+}
+
+/// The chain once all blocks in the spool are uploaded.
+fn with_pending(
+    mut chain: AnnouncedChain, spool: &Spool,
+) -> Result<AnnouncedChain, String> {
+    for entry in spool.list()? {
+        chain.track(&BlockContext::from(&spool.read(&entry)?));
+    }
+    Ok(chain)
 }
 
 impl DebankLiveSink for DebankPipeline {
     fn start_epoch(&self) -> u64 { self.config.start_epoch }
 
     fn needs_epoch(&self, height: u64, hash: &H256) -> bool {
-        if self.chain.lock().is_announced(height, hash) {
-            return false;
-        }
-        // On error the epoch is produced again, the uploader skips
-        // duplicates.
-        !self.spool.contains(height, hash).unwrap_or(false)
+        // A block that was replaced by a fork is needed again when the pivot
+        // chain switches back to it, even if it is still in the spool.
+        !self.produced.lock().is_announced(height, hash)
     }
 
     fn on_epoch_executed(&self, epoch: DebankLiveEpoch) -> Result<(), String> {
@@ -150,6 +168,7 @@ impl DebankLiveSink for DebankPipeline {
             state_diff: output.state_diff.0,
         };
         self.spool.push(&record)?;
+        self.produced.lock().track(&BlockContext::from(&record));
         Ok(())
     }
 }

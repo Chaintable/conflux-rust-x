@@ -1,6 +1,8 @@
 //! Uploads spooled blocks to S3 and announces them on Kafka in production
 //! order, like the Go pipeline `PushProcessor` and the `etl` of
 //! background-tracer. Without Kafka the blocks are only uploaded.
+//!
+//! Blocks replaced by a fork are marked in their validation objects.
 
 use crate::{
     chain::{
@@ -9,6 +11,8 @@ use crate::{
     spool::{Spool, SpoolEntry, SpoolRecord},
 };
 use aws_sdk_s3::{primitives::ByteStream, Client as S3Client};
+use cfx_rpc_eth_types::debank::BlockValidation;
+use cfx_types::H256;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use log::{error, info, warn};
 use parking_lot::Mutex;
@@ -18,7 +22,9 @@ use rdkafka::{
     ClientConfig, Message, Offset, TopicPartitionList,
 };
 use std::{
-    io::{Read, Write},
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{ErrorKind, Read, Write},
     sync::Arc,
     time::Duration,
 };
@@ -27,6 +33,8 @@ use std::{
 const BATCH: usize = 64;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const IDLE_DELAY: Duration = Duration::from_millis(200);
+/// The canonical chain of a node that doesn't announce, in the spool directory.
+const CHAIN_FILE: &str = "chain.json";
 
 #[derive(Debug, Clone)]
 pub struct UploadConfig {
@@ -83,10 +91,11 @@ impl Uploader {
         })
     }
 
-    /// Rebuilds the announced chain from the last Kafka messages.
-    pub fn resume_from_kafka(&self, max_messages: i64) -> Result<(), String> {
+    /// Restores the canonical chain from the last Kafka messages, or from the
+    /// local file if nothing is announced.
+    pub fn resume(&self, max_messages: i64) -> Result<(), String> {
         let Some(kafka) = &self.config.kafka else {
-            return Ok(());
+            return self.load_chain();
         };
         let consumer: BaseConsumer = ClientConfig::new()
             .set("bootstrap.servers", &kafka.brokers)
@@ -141,6 +150,35 @@ impl Uploader {
         Ok(())
     }
 
+    fn load_chain(&self) -> Result<(), String> {
+        let path = self.spool.dir().join(CHAIN_FILE);
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("read {:?}: {}", path, e)),
+        };
+        let blocks: Vec<BlockContext> = serde_json::from_slice(&data)
+            .map_err(|e| format!("decode {:?}: {}", path, e))?;
+        let mut chain = self.chain.lock();
+        for block in &blocks {
+            chain.track(block);
+        }
+        info!("debank pipeline: resumed, head {:?}", chain.head());
+        Ok(())
+    }
+
+    fn save_chain(&self) -> Result<(), String> {
+        let path = self.spool.dir().join(CHAIN_FILE);
+        let data = {
+            let chain = self.chain.lock();
+            serde_json::to_vec(&chain.blocks().collect::<Vec<_>>())
+                .map_err(|e| e.to_string())?
+        };
+        self.spool
+            .write_atomic(&path, &data)
+            .map_err(|e| format!("write {:?}: {}", path, e))
+    }
+
     pub async fn run(self) {
         loop {
             match self.run_batch().await {
@@ -162,34 +200,35 @@ impl Uploader {
         if entries.is_empty() {
             return Ok(0);
         }
-        let Some(producer) = &self.producer else {
-            return self.upload_only(entries).await;
-        };
 
         // Plan on a copy in production order; the shared chain only moves
-        // once Kafka acknowledged the announcement.
+        // once the batch is uploaded and announced.
         let mut draft = self.chain.lock().clone();
-        let mut planned = vec![];
+        let mut planned: Vec<(SpoolEntry, SpoolRecord, bool)> = vec![];
+        let mut notifications: Vec<BlockChangeNotification> = vec![];
         let mut gap = None;
         for entry in entries {
             let record = self.spool.read(&entry)?;
-            let block = BlockContext {
-                hash: record.hash,
-                parent_hash: record.parent_hash,
-                block_number: record.number,
-                timestamp: record.timestamp,
+            let block = BlockContext::from(&record);
+            let plan = if self.producer.is_some() {
+                draft.plan(&block)
+            } else {
+                draft.plan_unannounced(&block)
             };
-            match draft.plan(&block) {
-                Plan::Skip => planned.push((entry, record, None)),
+            let upload = match plan {
+                Plan::Skip => false,
+                Plan::Reupload => true,
                 Plan::Announce(n) => {
                     draft.apply(&n);
-                    planned.push((entry, record, Some(n)));
+                    merge(&mut notifications, n);
+                    true
                 }
                 Plan::Gap(reason) => {
                     gap = Some(reason);
                     break;
                 }
-            }
+            };
+            planned.push((entry, record, upload));
         }
         if planned.is_empty() {
             if let Some(reason) = gap {
@@ -197,98 +236,168 @@ impl Uploader {
             }
         }
 
-        futures::future::join_all(
-            planned
+        let uploads: Vec<&SpoolRecord> = planned
+            .iter()
+            .filter(|(_, _, upload)| *upload)
+            .map(|(_, record, _)| record)
+            .collect();
+        let with_diff = last_of_each_state_root(&uploads);
+        let existing: HashSet<H256> = futures::future::join_all(
+            uploads
                 .iter()
-                .filter(|(_, _, n)| n.is_some())
-                .map(|(_, record, _)| self.upload(record)),
+                .zip(with_diff)
+                .map(|(record, diff)| self.upload(record, diff)),
+        )
+        .await
+        .into_iter()
+        .zip(&uploads)
+        .filter(|(stored, _)| !stored)
+        .map(|(_, record)| record.hash)
+        .collect();
+        futures::future::join_all(
+            fork_marks(&notifications)
+                .into_iter()
+                // A validation object that was just created is not a fork.
+                .filter(|((_, hash), fork)| *fork || existing.contains(hash))
+                .map(|((number, hash), fork)| {
+                    self.mark_fork(number, hash, fork)
+                }),
         )
         .await;
 
-        let mut notifications: Vec<BlockChangeNotification> = vec![];
-        for (_, _, n) in &planned {
-            if let Some(n) = n {
-                merge(&mut notifications, n.clone());
-            }
-        }
         for notification in &notifications {
-            self.announce(producer, notification).await;
+            if let Some(producer) = &self.producer {
+                self.announce(producer, notification).await;
+            }
             self.chain.lock().apply(notification);
+        }
+        if self.producer.is_none() && !notifications.is_empty() {
+            self.save_chain()?;
         }
         for (entry, _, _) in &planned {
             self.spool.remove(entry)?;
         }
-        if let Some(b) = notifications.last().and_then(|n| n.new_blocks.last())
-        {
+        if let Some((_, last, _)) = planned.last() {
             info!(
-                "debank pipeline: announced up to block {} {:?}",
-                b.block_number, b.hash
+                "debank pipeline: {} {} blocks up to {} {:?}",
+                if self.producer.is_some() {
+                    "announced"
+                } else {
+                    "uploaded"
+                },
+                planned.len(),
+                last.number,
+                last.hash
             );
         }
         Ok(planned.len())
     }
 
-    /// Uploads the blocks, forks included, without announcing them.
-    async fn upload_only(
-        &self, entries: Vec<SpoolEntry>,
-    ) -> Result<usize, String> {
-        let records = entries
-            .iter()
-            .map(|e| self.spool.read(e))
-            .collect::<Result<Vec<_>, _>>()?;
-        futures::future::join_all(records.iter().map(|r| self.upload(r))).await;
-        for entry in &entries {
-            self.spool.remove(entry)?;
-        }
-        let last = records.last().expect("not empty");
-        info!(
-            "debank pipeline: uploaded {} blocks up to {} {:?}",
-            records.len(),
-            last.number,
-            last.hash
-        );
-        Ok(entries.len())
-    }
-
-    async fn upload(&self, record: &SpoolRecord) {
+    /// Returns whether the validation object was created. An existing one is
+    /// kept, since it may have been marked as a fork.
+    async fn upload(&self, record: &SpoolRecord, with_diff: bool) -> bool {
         let id = format!("{:?}", record.hash);
         let mut puts = vec![
             self.put(
                 &self.config.chain_table_bucket,
-                format!("{}/{}", self.prefix, id),
-                &record.block_file,
-                true,
+                self.validation_key(record.number, &record.hash),
+                &record.validation,
+                PutIf::Absent,
             ),
-            // The consistency checker rewrites `is_fork` in place, so an
-            // existing validation object is never overwritten.
             self.put(
                 &self.config.chain_table_bucket,
-                format!("{}/{}/{}", self.prefix, record.number, id),
-                &record.validation,
-                false,
+                format!("{}/{}", self.prefix, id),
+                &record.block_file,
+                PutIf::Always,
             ),
             self.put(
                 &self.config.nodex_bucket,
                 format!("{}/{}/block", self.prefix, id),
                 &record.header,
-                true,
+                PutIf::Always,
             ),
         ];
-        if record.state_root != record.parent_state_root {
+        if with_diff {
             puts.push(self.put(
                 &self.config.nodex_bucket,
                 format!("{}/{:?}/stateDiff", self.prefix, record.state_root),
                 &record.state_diff,
-                true,
+                PutIf::Always,
             ));
         }
-        futures::future::join_all(puts).await;
+        futures::future::join_all(puts).await[0]
     }
 
-    /// Retries until the object is stored.
+    fn validation_key(&self, number: u64, hash: &H256) -> String {
+        format!("{}/{}/{:?}", self.prefix, number, hash)
+    }
+
+    /// Sets `is_fork` in the validation object of a block. The consistency
+    /// checker does the same when it handles the announcement, this keeps the
+    /// marks right without it.
+    async fn mark_fork(&self, number: u64, hash: H256, is_fork: bool) {
+        let bucket = &self.config.chain_table_bucket;
+        let key = self.validation_key(number, &hash);
+        loop {
+            match self.try_mark_fork(bucket, &key, is_fork).await {
+                Ok(true) => {
+                    return info!(
+                        "debank pipeline: block {} {:?} is_fork={}",
+                        number, hash, is_fork
+                    )
+                }
+                Ok(false) => return,
+                Err(e) => {
+                    warn!(
+                        "debank pipeline: mark s3://{}/{} failed, retrying: {}",
+                        bucket, key, e
+                    );
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
+    /// Returns whether the mark changed.
+    async fn try_mark_fork(
+        &self, bucket: &str, key: &str, is_fork: bool,
+    ) -> Result<bool, String> {
+        let object =
+            match self.s3.get_object().bucket(bucket).key(key).send().await {
+                Ok(object) => object,
+                Err(e)
+                    if e.as_service_error()
+                        .is_some_and(|e| e.is_no_such_key()) =>
+                {
+                    warn!(
+                        "debank pipeline: no s3://{}/{} to mark",
+                        bucket, key
+                    );
+                    return Ok(false);
+                }
+                Err(e) => return Err(format!("{:?}", e)),
+            };
+        let etag = object.e_tag().ok_or("no etag")?.to_string();
+        let data = object.body.collect().await.map_err(|e| e.to_string())?;
+        let Some(data) = with_fork_mark(&data.into_bytes(), is_fork)? else {
+            return Ok(false);
+        };
+        // Read it again if the checker changed it in between.
+        if self
+            .put(bucket, key.to_string(), &data, PutIf::Matches(etag))
+            .await
+        {
+            Ok(true)
+        } else {
+            Err("changed concurrently".into())
+        }
+    }
+
+    /// Retries until the object is stored, or returns false if the condition
+    /// does not hold.
     async fn put(
-        &self, bucket: &str, key: String, data: &[u8], overwrite: bool,
-    ) {
+        &self, bucket: &str, key: String, data: &[u8], condition: PutIf,
+    ) -> bool {
         loop {
             let mut req = self
                 .s3
@@ -296,16 +405,18 @@ impl Uploader {
                 .bucket(bucket)
                 .key(&key)
                 .body(ByteStream::from(data.to_vec()));
-            if !overwrite {
-                req = req.if_none_match("*");
+            match &condition {
+                PutIf::Always => {}
+                PutIf::Absent => req = req.if_none_match("*"),
+                PutIf::Matches(etag) => req = req.if_match(etag),
             }
             match req.send().await {
-                Ok(_) => return,
+                Ok(_) => return true,
                 Err(e)
                     if e.raw_response()
                         .is_some_and(|r| r.status().as_u16() == 412) =>
                 {
-                    return
+                    return false
                 }
                 Err(e) => {
                     warn!(
@@ -343,6 +454,57 @@ impl Uploader {
     }
 }
 
+enum PutIf {
+    Always,
+    Absent,
+    Matches(String),
+}
+
+/// Which records upload their state diff. The object is named by the state
+/// root, which blocks of two branches may share: only the last of them in
+/// production order, the canonical one, may write it.
+fn last_of_each_state_root(records: &[&SpoolRecord]) -> Vec<bool> {
+    let mut seen = HashSet::new();
+    let mut last: Vec<bool> = records
+        .iter()
+        .rev()
+        .map(|r| {
+            r.state_root != r.parent_state_root && seen.insert(r.state_root)
+        })
+        .collect();
+    last.reverse();
+    last
+}
+
+/// The final fork mark of every block in the notifications.
+fn fork_marks(
+    notifications: &[BlockChangeNotification],
+) -> BTreeMap<(u64, H256), bool> {
+    let mut marks = BTreeMap::new();
+    for n in notifications {
+        for (blocks, fork) in [(&n.drop_blocks, true), (&n.new_blocks, false)] {
+            for b in blocks {
+                marks.insert((b.block_number, b.hash), fork);
+            }
+        }
+    }
+    marks
+}
+
+/// The gzipped validation object with the mark, or none if it is set already.
+fn with_fork_mark(
+    data: &[u8], is_fork: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut validation: BlockValidation =
+        serde_json::from_slice(&gunzip(data)?).map_err(|e| e.to_string())?;
+    if validation.is_fork == is_fork {
+        return Ok(None);
+    }
+    validation.is_fork = is_fork;
+    let json = serde_json::to_vec(&validation).map_err(|e| e.to_string())?;
+    Ok(Some(gzip(&json)))
+}
+
 pub fn gzip(data: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data).expect("write to vec");
@@ -355,4 +517,78 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut out)
         .map_err(|e| format!("gunzip: {}", e))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(number: u64, id: u8, parent: u8, root: u8) -> SpoolRecord {
+        SpoolRecord {
+            hash: H256::repeat_byte(id),
+            parent_hash: H256::repeat_byte(parent),
+            number,
+            timestamp: 1,
+            state_root: H256::repeat_byte(root),
+            parent_state_root: H256::zero(),
+            header: vec![],
+            block_file: vec![],
+            validation: vec![],
+            state_diff: vec![id],
+        }
+    }
+
+    #[test]
+    fn last_block_with_a_state_root_writes_its_diff() {
+        let mut unchanged = record(4, 5, 4, 7);
+        unchanged.parent_state_root = unchanged.state_root;
+        let records = [
+            record(1, 1, 0, 10),
+            record(2, 2, 1, 20),
+            record(2, 3, 1, 20),
+            record(3, 4, 3, 30),
+            unchanged,
+        ];
+        assert_eq!(
+            last_of_each_state_root(&records.iter().collect::<Vec<_>>()),
+            [true, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn marks_the_final_branch() {
+        let mut chain = AnnouncedChain::new(0, 100);
+        let mut notifications = vec![];
+        // block 2 is replaced by 3, which is replaced by 2 again
+        for r in [
+            record(1, 1, 0, 10),
+            record(2, 2, 1, 20),
+            record(2, 3, 1, 21),
+            record(2, 2, 1, 20),
+        ] {
+            match chain.plan_unannounced(&BlockContext::from(&r)) {
+                Plan::Announce(n) => {
+                    chain.apply(&n);
+                    merge(&mut notifications, n);
+                }
+                other => panic!("unexpected plan {:?}", other),
+            }
+        }
+        let marks: Vec<_> = fork_marks(&notifications)
+            .into_iter()
+            .map(|((number, hash), fork)| (number, hash.0[0], fork))
+            .collect();
+        assert_eq!(marks, [(1, 1, false), (2, 2, false), (2, 3, true)]);
+    }
+
+    #[test]
+    fn fork_mark_keeps_the_other_fields() {
+        let json = br#"{"validation_hash":854763,"is_fork":false,"txs_count":1,"events_count":2,"traces_count":3,"error_events_count":4,"error_traces_count":5,"storage_contracts_count":6}"#;
+        let marked = with_fork_mark(&gzip(json), true).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(gunzip(&marked).unwrap()).unwrap(),
+            String::from_utf8_lossy(json).replace("false", "true")
+        );
+        assert_eq!(with_fork_mark(&marked, true).unwrap(), None);
+    }
 }

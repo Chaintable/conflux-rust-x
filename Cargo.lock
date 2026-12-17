@@ -2127,6 +2127,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "cfx-rpc-eth-impl",
+ "cfx-rpc-eth-types",
  "cfx-types",
  "cfxcore",
  "flate2",
