@@ -364,6 +364,7 @@ build_config! {
         (invalid_block_hash_cache_size_in_count, (usize), DEFAULT_INVALID_BLOCK_HASH_CACHE_SIZE_IN_COUNT)
         (rocksdb_cache_size, (Option<usize>), Some(128))
         (rocksdb_compaction_profile, (Option<String>), None)
+        (rocksdb_max_open_files, (i32), 512)
         (storage_delta_mpts_cache_recent_lfu_factor, (f64), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_RECENT_LFU_FACTOR)
         (storage_delta_mpts_cache_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_SIZE)
         (storage_delta_mpts_cache_start_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_START_SIZE)
@@ -654,13 +655,14 @@ impl Configuration {
                 Some(p) => db::DatabaseCompactionProfile::from_str(p).unwrap(),
                 None => db::DatabaseCompactionProfile::default(),
             };
-        let db_config = db::db_config(
+        let mut db_config = db::db_config(
             &db_dir,
             self.raw_conf.rocksdb_cache_size,
             compact_profile,
             NUM_COLUMNS,
             self.raw_conf.rocksdb_disable_wal,
         );
+        db_config.max_open_files = self.raw_conf.rocksdb_max_open_files;
         (db_dir, db_config)
     }
 

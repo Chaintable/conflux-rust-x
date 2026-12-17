@@ -470,6 +470,14 @@ jsonrpc_local_http_port=12539
 #
 # rocksdb_cache_size = 128
 
+# Max number of files the block database keeps open, or -1 for no limit.
+# Only applies if `block_db_type = "rocksdb"`.
+# The index and the filter of a file are only cached while it is open, so if the database has many more files than
+# this (an archive node has over 10000), most lookups open a file and load them again. Each open file takes up to
+# about 2 MB of memory, and the open file limit of the process must be above this value.
+#
+# rocksdb_max_open_files = 512
+
 # Rocksdb compaction file path.
 # Only applies if `block_db_type = "rocksdb"`.
 # If not set, compaction configuration will be set automatically by rocksdb.

@@ -26,12 +26,66 @@ pub struct SnapshotDbManagerSqlite {
     snapshot_epoch_id_before_recovered: RwLock<Option<EpochId>>,
     reconstruct_snapshot_id_for_reboot: RwLock<Option<EpochId>>,
     backup_mpt_snapshot: bool,
+    /// When to copy the parent snapshot in full for a merge.
+    snapshot_copy_cost: Mutex<ReflinkCopyCost>,
+    /// When to rewrite the latest MPT, from the duration of its backups.
+    latest_mpt_copy_cost: Arc<Mutex<ReflinkCopyCost>>,
 }
 
 #[derive(Debug)]
 enum CopyType {
     Cow,
     Std,
+}
+
+/// Decides when the files of a snapshot are rewritten.
+///
+/// A reflink copy maps every extent of its source, and a write to a shared
+/// extent splits it. Each snapshot is a reflink copy of its parent with the
+/// changes merged in, and the latest MPT is written in place between its
+/// backups, so their extents only grow in number and every copy takes longer
+/// than the one before: 34s for a 22G mainnet snapshot in 2 million extents,
+/// and under 1s once its files were rewritten. Rewriting them pays off when
+/// the reflink copies since the last rewrite lost as much time as it takes.
+struct ReflinkCopyCost {
+    /// The fastest reflink copy since the last rewrite, taken as the duration
+    /// for unfragmented files. `None` until the first copy after a rewrite.
+    /// Before the first rewrite all the copy time counts as lost.
+    baseline: Option<Duration>,
+    /// Time the reflink copies took over the baseline since the last rewrite.
+    lost: Duration,
+    /// Duration of the last rewrite.
+    rewrite: Duration,
+}
+
+impl ReflinkCopyCost {
+    /// Duration assumed for a rewrite before the first one.
+    const ASSUMED_REWRITE: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self {
+            baseline: Some(Duration::ZERO),
+            lost: Duration::ZERO,
+            rewrite: Self::ASSUMED_REWRITE,
+        }
+    }
+
+    fn record_reflink_copy(&mut self, elapsed: Duration) {
+        let baseline = self.baseline.map_or(elapsed, |b| b.min(elapsed));
+        self.baseline = Some(baseline);
+        self.lost += elapsed - baseline;
+    }
+
+    fn record_rewrite(&mut self, elapsed: Duration) {
+        self.baseline = None;
+        self.lost = Duration::ZERO;
+        self.rewrite = elapsed;
+    }
+
+    /// Waits for as much lost time again before the next attempt.
+    fn rewrite_failed(&mut self) { self.lost = Duration::ZERO; }
+
+    fn rewrite_due(&self) -> bool { self.lost >= self.rewrite }
 }
 
 pub struct SnapshotDbWriteable {
@@ -121,6 +175,8 @@ pub type AlreadyOpenSnapshots<T> =
     Arc<RwLock<HashMap<PathBuf, Option<Weak<T>>>>>;
 
 impl SnapshotDbManagerSqlite {
+    const FULL_COPY_BUFFER_SIZE: usize = 4 << 20;
+    const FULL_COPY_THREADS: usize = 4;
     pub const LATEST_MPT_SNAPSHOT_DIR: &'static str = "latest";
     const MPT_SNAPSHOT_DIR: &'static str = "mpt_snapshot";
     const SNAPSHOT_DB_SQLITE_DIR_PREFIX: &'static str = "sqlite_";
@@ -175,6 +231,8 @@ impl SnapshotDbManagerSqlite {
             snapshot_epoch_id_before_recovered: RwLock::new(None),
             reconstruct_snapshot_id_for_reboot: RwLock::new(None),
             backup_mpt_snapshot,
+            snapshot_copy_cost: Mutex::new(ReflinkCopyCost::new()),
+            latest_mpt_copy_cost: Arc::new(Mutex::new(ReflinkCopyCost::new())),
         })
     }
 
@@ -380,7 +438,8 @@ impl SnapshotDbManagerSqlite {
     /// The latest MPT is taken before the open lock, because its holder takes
     /// the open lock to open snapshots while it merges. The rebuild runs
     /// before the open lock too, because it takes the copying lock and a
-    /// writer holding the copying lock may take the open lock.
+    /// writer holding the copying lock may take the open lock. The latest MPT
+    /// is rewritten at the same point when its backups got slow.
     fn open_snapshot_write(
         &self, snapshot_path: PathBuf, create: bool, new_epoch_height: u64,
         mpt_snapshot_path: Option<PathBuf>, new_snapshot_id: &EpochId,
@@ -407,6 +466,16 @@ impl SnapshotDbManagerSqlite {
                 && latest_epoch_id != *new_snapshot_id
             {
                 self.rewind_latest_mpt_snapshot(rewind?)?;
+            }
+        }
+
+        if latest_mpt_permit.is_some()
+            && mpt_snapshot_path.is_none()
+            && self.latest_mpt_copy_cost.lock().rewrite_due()
+        {
+            if let Err(e) = self.rewrite_latest_mpt_snapshot() {
+                warn!("Fail to rewrite the latest mpt snapshot, err={:?}", e);
+                self.latest_mpt_copy_cost.lock().rewrite_failed();
             }
         }
 
@@ -908,6 +977,179 @@ impl SnapshotDbManagerSqlite {
         }
     }
 
+    /// Copies the parent snapshot for a merge, in full when its reflink copies
+    /// got slow.
+    fn copy_snapshot_for_merge(
+        &self, old_snapshot_path: &Path, new_snapshot_path: &Path,
+    ) -> Result<CopyType> {
+        if self.snapshot_copy_cost.lock().rewrite_due() {
+            let start = Instant::now();
+            match Self::copy_snapshot_in_full(
+                old_snapshot_path,
+                new_snapshot_path,
+            ) {
+                Ok(()) => {
+                    let elapsed = start.elapsed();
+                    info!(
+                        "Copied snapshot {:?} in full in {:?}",
+                        old_snapshot_path, elapsed
+                    );
+                    self.snapshot_copy_cost.lock().record_rewrite(elapsed);
+                    return Ok(CopyType::Std);
+                }
+                Err(e) => {
+                    warn!(
+                        "Fail to copy snapshot {:?} in full, err={:?}",
+                        old_snapshot_path, e,
+                    );
+                    self.snapshot_copy_cost.lock().rewrite_failed();
+                }
+            }
+        }
+
+        let start = Instant::now();
+        let copy_type = Self::try_copy_snapshot(
+            old_snapshot_path,
+            new_snapshot_path,
+            self.force_cow,
+        )?;
+        if let CopyType::Cow = copy_type {
+            let elapsed = start.elapsed();
+            info!(
+                "Copied snapshot {:?} by reflink in {:?}",
+                old_snapshot_path, elapsed
+            );
+            self.snapshot_copy_cost.lock().record_reflink_copy(elapsed);
+        }
+        Ok(copy_type)
+    }
+
+    /// Copies the files of the snapshot at `from` into the new directory
+    /// `to` by reading and writing their contents, so that the copy shares
+    /// no extent with the source. `cp` and `fs::copy` reflink where they can.
+    /// Nothing is left at `to` on failure.
+    fn copy_snapshot_in_full(from: &Path, to: &Path) -> io::Result<()> {
+        let mut file_names = vec![];
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other(format!(
+                    "{:?} is not a file",
+                    entry.path()
+                )));
+            }
+            file_names.push(entry.file_name());
+        }
+
+        fs::create_dir(to)?;
+        let next_file = AtomicUsize::new(0);
+        let copy_files = || -> io::Result<()> {
+            let mut buffer = vec![0; Self::FULL_COPY_BUFFER_SIZE];
+            while let Some(file_name) =
+                file_names.get(next_file.fetch_add(1, Ordering::Relaxed))
+            {
+                let copied = Self::copy_file_contents(
+                    &from.join(file_name),
+                    &to.join(file_name),
+                    &mut buffer,
+                );
+                if copied.is_err() {
+                    // Stop the other threads.
+                    next_file.store(file_names.len(), Ordering::Relaxed);
+                    return copied;
+                }
+            }
+            Ok(())
+        };
+        let result: io::Result<()> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..Self::FULL_COPY_THREADS)
+                .map(|_| scope.spawn(&copy_files))
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("copy thread panicked"))
+                .collect()
+        });
+        if result.is_err() {
+            if let Err(e) = fs::remove_dir_all(to) {
+                error!("remove snapshot err: path={:?} err={:?}", to, e);
+            }
+        }
+        result
+    }
+
+    fn copy_file_contents(
+        from: &Path, to: &Path, buffer: &mut [u8],
+    ) -> io::Result<()> {
+        let mut source = fs::File::open(from)?;
+        let mut target = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        let mut copied = 0;
+        loop {
+            let read = match source.read(buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            target.write_all(&buffer[..read])?;
+            copied += read as u64;
+        }
+        if copied != source.metadata()?.len() {
+            return Err(io::Error::other(format!(
+                "{:?} changed while it was copied",
+                from
+            )));
+        }
+        // The source is removed or no longer used once the copy replaces it.
+        target.sync_all()
+    }
+
+    /// Replaces the latest MPT with a full copy of itself, when its backups by
+    /// reflink got slow.
+    ///
+    /// The caller holds the latest MPT permit and not the open lock.
+    fn rewrite_latest_mpt_snapshot(&self) -> Result<()> {
+        let temp_mpt_path = self.mpt_snapshot_path.join(
+            Self::SNAPSHOT_DB_SQLITE_DIR_PREFIX.to_string() + "rewrite_temp",
+        );
+        let old_mpt_path = self.mpt_snapshot_path.join(
+            Self::SNAPSHOT_DB_SQLITE_DIR_PREFIX.to_string() + "rewrite_old",
+        );
+        for path in [&temp_mpt_path, &old_mpt_path] {
+            if path.exists() {
+                fs::remove_dir_all(path)?;
+            }
+        }
+
+        // A backup thread may be copying the latest MPT.
+        let _copy_lock = self.copying_mpt_snapshot.lock();
+        let latest_mpt_path = self.get_latest_mpt_snapshot_db_path();
+        let start = Instant::now();
+        Self::copy_snapshot_in_full(&latest_mpt_path, &temp_mpt_path)?;
+        Self::rename_snapshot_db(&latest_mpt_path, &old_mpt_path)?;
+        if let Err(e) =
+            Self::rename_snapshot_db(&temp_mpt_path, &latest_mpt_path)
+        {
+            Self::rename_snapshot_db(&old_mpt_path, &latest_mpt_path)?;
+            fs::remove_dir_all(&temp_mpt_path)?;
+            return Err(e);
+        }
+        let elapsed = start.elapsed();
+        info!("Rewrote the latest mpt snapshot in {:?}", elapsed);
+        self.latest_mpt_copy_cost.lock().record_rewrite(elapsed);
+
+        if let Err(e) = fs::remove_dir_all(&old_mpt_path) {
+            error!(
+                "remove mpt snapshot err: path={:?} err={:?}",
+                old_mpt_path, e
+            );
+        }
+        Ok(())
+    }
+
     /// Returns error when cow copy fails, or when cow copy isn't supported with
     /// force_cow setting enabled; Ok(true) when cow copy succeeded;
     /// Ok(false) when cow copy isn't supported with force_cow setting disabled.
@@ -1019,21 +1261,36 @@ impl SnapshotDbManagerSqlite {
 
         let force_cow = self.force_cow;
         let copying_mpt_snapshot = Arc::clone(&self.copying_mpt_snapshot);
+        let latest_mpt_copy_cost = Arc::clone(&self.latest_mpt_copy_cost);
         thread::Builder::new()
             .name("Copy mpt snapshot".into())
             .spawn(move || {
                 let _open_lock = copying_mpt_snapshot.lock();
 
-                if let Err(e) = Self::try_copy_snapshot(
+                let start = Instant::now();
+                match Self::try_copy_snapshot(
                     latest_mpt_path.as_path(),
                     temp_mpt_path.as_path(),
                     force_cow,
                 ) {
-                    error!(
-                        "Copy mpt snapshot failed. Try copy snapshot error. \n Error {:?}",
-                        e
-                    );
-                    return;
+                    Ok(CopyType::Cow) => {
+                        let elapsed = start.elapsed();
+                        info!(
+                            "Copied the latest mpt snapshot by reflink in {:?}",
+                            elapsed
+                        );
+                        latest_mpt_copy_cost
+                            .lock()
+                            .record_reflink_copy(elapsed);
+                    }
+                    Ok(CopyType::Std) => {}
+                    Err(e) => {
+                        error!(
+                            "Copy mpt snapshot failed. Try copy snapshot error. \n Error {:?}",
+                            e
+                        );
+                        return;
+                    }
                 }
 
                 if new_mpt_snapshot_db_path.exists() {
@@ -1378,11 +1635,12 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
             let (db_path, copied) = if recover_mpt_with_kv_snapshot_exist {
                 (new_snapshot_db_path.clone(), false)
             } else {
-                let copied = if let Ok(copy_type) = Self::try_copy_snapshot(
-                    self.get_snapshot_db_path(old_snapshot_epoch_id).as_path(),
-                    temp_db_path.as_path(),
-                    self.force_cow,
-                ) {
+                let copied = if let Ok(copy_type) = self
+                    .copy_snapshot_for_merge(
+                        self.get_snapshot_db_path(old_snapshot_epoch_id)
+                            .as_path(),
+                        temp_db_path.as_path(),
+                    ) {
                     cow = match copy_type {
                         CopyType::Cow => true,
                         _ => false,
@@ -1853,12 +2111,16 @@ use rustc_hex::ToHex;
 use std::{
     collections::HashMap,
     fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     str::FromStr,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
 
@@ -1867,3 +2129,189 @@ use super::{
     snapshot_db_sqlite::SnapshotDbSqlite, snapshot_mpt::SnapshotMpt,
     snapshot_mpt_db_sqlite::SnapshotMptDbSqlite,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(secs: u64) -> Duration { Duration::from_secs(secs) }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cfx_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_dir_contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn write_snapshot_files(dir: &Path) {
+        fs::create_dir(dir).unwrap();
+        let buffer_size = SnapshotDbManagerSqlite::FULL_COPY_BUFFER_SIZE;
+        // More files than threads, empty, and across the copy buffer.
+        for (i, len) in [0, 1, 4096, buffer_size, 2 * buffer_size + 123, 77]
+            .into_iter()
+            .enumerate()
+        {
+            let contents: Vec<u8> =
+                (0..len).map(|byte| (byte * 31 + i) as u8).collect();
+            fs::write(dir.join(format!("shard_{:02x}", i)), contents).unwrap();
+        }
+    }
+
+    #[test]
+    fn rewrite_is_due_when_reflink_copies_lost_its_duration() {
+        let mut cost = ReflinkCopyCost::new();
+        // All the copy time counts as lost before the first rewrite.
+        cost.record_reflink_copy(secs(20));
+        assert!(!cost.rewrite_due());
+        cost.record_reflink_copy(secs(20));
+        assert!(cost.rewrite_due());
+
+        cost.record_rewrite(secs(40));
+        assert!(!cost.rewrite_due());
+        // The first copy after the rewrite is the baseline. The following
+        // ones lose 1s to 8s, 36s in total.
+        for elapsed in 1..=9 {
+            cost.record_reflink_copy(secs(elapsed));
+        }
+        assert!(!cost.rewrite_due());
+        cost.record_reflink_copy(secs(5));
+        assert!(cost.rewrite_due());
+
+        cost.rewrite_failed();
+        assert!(!cost.rewrite_due());
+    }
+
+    #[test]
+    fn rewrite_is_not_repeated_when_copies_stay_slow() {
+        let mut cost = ReflinkCopyCost::new();
+        cost.record_reflink_copy(secs(60));
+        assert!(cost.rewrite_due());
+
+        cost.record_rewrite(secs(40));
+        for _ in 0..100 {
+            cost.record_reflink_copy(secs(60));
+        }
+        assert!(!cost.rewrite_due());
+    }
+
+    #[test]
+    fn copy_snapshot_in_full_copies_every_file() {
+        let dir = test_dir("copy_snapshot_in_full");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        write_snapshot_files(&from);
+
+        SnapshotDbManagerSqlite::copy_snapshot_in_full(&from, &to).unwrap();
+        assert_eq!(read_dir_contents(&to), read_dir_contents(&from));
+
+        // An existing target is left alone.
+        assert!(
+            SnapshotDbManagerSqlite::copy_snapshot_in_full(&from, &to).is_err()
+        );
+        assert_eq!(read_dir_contents(&to), read_dir_contents(&from));
+
+        // A failed copy leaves nothing behind.
+        fs::create_dir(from.join("dir")).unwrap();
+        let failed = dir.join("failed");
+        assert!(
+            SnapshotDbManagerSqlite::copy_snapshot_in_full(&from, &failed)
+                .is_err()
+        );
+        assert!(!failed.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slow_reflink_copies_make_the_next_merge_copy_in_full() {
+        let dir = test_dir("copy_snapshot_for_merge");
+        let manager = SnapshotDbManagerSqlite::new(
+            dir.join("snapshot"),
+            /* max_open_snapshots = */ 16,
+            /* use_isolated_db_for_mpt_table = */ true,
+            None,
+            /* era_epoch_count = */ 10,
+            /* backup_mpt_snapshot = */ true,
+        )
+        .unwrap();
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        write_snapshot_files(&old);
+
+        manager
+            .snapshot_copy_cost
+            .lock()
+            .record_reflink_copy(secs(60));
+        assert!(matches!(
+            manager.copy_snapshot_for_merge(&old, &new).unwrap(),
+            CopyType::Std
+        ));
+        assert_eq!(read_dir_contents(&new), read_dir_contents(&old));
+        assert!(!manager.snapshot_copy_cost.lock().rewrite_due());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rewrite_latest_mpt_snapshot_keeps_its_contents() {
+        let dir = test_dir("rewrite_latest_mpt_snapshot");
+        let manager = SnapshotDbManagerSqlite::new(
+            dir.join("snapshot"),
+            /* max_open_snapshots = */ 16,
+            /* use_isolated_db_for_mpt_table = */ true,
+            None,
+            /* era_epoch_count = */ 10,
+            /* backup_mpt_snapshot = */ true,
+        )
+        .unwrap();
+        let latest_mpt_path = manager.get_latest_mpt_snapshot_db_path();
+        let contents = read_dir_contents(&latest_mpt_path);
+        assert!(contents.iter().any(|(_, bytes)| !bytes.is_empty()));
+
+        manager
+            .latest_mpt_copy_cost
+            .lock()
+            .record_reflink_copy(secs(60));
+        manager.rewrite_latest_mpt_snapshot().unwrap();
+        assert_eq!(read_dir_contents(&latest_mpt_path), contents);
+        assert!(!manager.latest_mpt_copy_cost.lock().rewrite_due());
+        // Only the latest MPT is left in the directory.
+        assert_eq!(
+            fs::read_dir(manager.get_mpt_snapshot_dir())
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // It can still be opened for writing.
+        let mpt_db = manager
+            .open_mpt_snapshot_write(
+                latest_mpt_path,
+                /* create = */ false,
+                /* new_epoch_height = */ 10,
+                &EpochId::from_low_u64_be(1),
+                None,
+            )
+            .unwrap();
+        drop(mpt_db);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
