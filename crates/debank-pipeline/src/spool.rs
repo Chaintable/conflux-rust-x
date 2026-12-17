@@ -109,22 +109,27 @@ impl Spool {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let name =
             format!("{:020}-{}-{:x}.rlp", seq, record.number, record.hash);
-        let tmp = self.tmp_dir.join(&name);
         let path = self.dir.join(&name);
         let data = rlp::encode(record);
-        let write = || -> std::io::Result<()> {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
-            fs::rename(&tmp, &path)
-        };
-        write().map_err(|e| format!("write {:?}: {}", path, e))?;
+        self.write_atomic(&path, &data)
+            .map_err(|e| format!("write {:?}: {}", path, e))?;
         Ok(SpoolEntry {
             seq,
             number: record.number,
             hash: record.hash,
             path,
         })
+    }
+
+    /// Durably replaces a file in the spool directory.
+    pub fn write_atomic(
+        &self, path: &Path, data: &[u8],
+    ) -> std::io::Result<()> {
+        let tmp = self.tmp_dir.join(path.file_name().expect("file path"));
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
     }
 
     /// Pending entries in production order.
@@ -142,13 +147,6 @@ impl Spool {
         }
         entries.sort();
         Ok(entries)
-    }
-
-    pub fn contains(&self, number: u64, hash: &H256) -> Result<bool, String> {
-        Ok(self
-            .list()?
-            .iter()
-            .any(|e| e.number == number && e.hash == *hash))
     }
 
     pub fn read(&self, entry: &SpoolEntry) -> Result<SpoolRecord, String> {
@@ -216,7 +214,6 @@ mod tests {
         // byte fields are rlp strings, not lists
         let raw = fs::read(&entries[2].path).unwrap();
         assert!(Rlp::new(&raw).at(7).unwrap().is_data());
-        assert!(spool.contains(6, &H256::repeat_byte(11)).unwrap());
         spool.remove(&entries[0]).unwrap();
         assert_eq!(spool.list().unwrap().len(), 3);
         fs::remove_dir_all(&dir).unwrap();

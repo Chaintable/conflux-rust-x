@@ -2,6 +2,7 @@
 //! `BlockChangeNotification`s, matching the Go pipeline
 //! (`types/block_notification.go`, `processor/push.go`).
 
+use crate::spool::SpoolRecord;
 use cfx_types::H256;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -14,6 +15,17 @@ pub struct BlockContext {
     pub block_number: u64,
     #[serde(default)]
     pub timestamp: u64,
+}
+
+impl From<&SpoolRecord> for BlockContext {
+    fn from(record: &SpoolRecord) -> Self {
+        Self {
+            hash: record.hash,
+            parent_hash: record.parent_hash,
+            block_number: record.number,
+            timestamp: record.timestamp,
+        }
+    }
 }
 
 /// `changeType` 1 announces new blocks, 2 a reorg that drops `dropBlocks`
@@ -44,12 +56,15 @@ where
 pub enum Plan {
     /// Already announced, or before the genesis block.
     Skip,
+    /// Older than the tracked chain: upload it again, the chain stays.
+    Reupload,
     Announce(BlockChangeNotification),
     /// The parent block was never announced, the block cannot be placed.
     Gap(String),
 }
 
-/// The recently announced canonical chain.
+/// The recent canonical chain: the blocks announced on Kafka, or uploaded if
+/// nothing is announced.
 #[derive(Clone)]
 pub struct AnnouncedChain {
     genesis: u64,
@@ -130,6 +145,46 @@ impl AnnouncedChain {
         ))
     }
 
+    /// Plans a block that is not announced. The chain may start at any block
+    /// and have gaps: a block executed on the local pivot chain replaces
+    /// everything tracked from its height on, even if its parent is unknown.
+    pub fn plan_unannounced(&self, block: &BlockContext) -> Plan {
+        let number = block.block_number;
+        match self.blocks.first_key_value() {
+            None => return Plan::Announce(new_blocks(vec![block.clone()])),
+            Some((oldest, _)) if number < *oldest => return Plan::Reupload,
+            Some(_) if self.contains(number, &block.hash) => return Plan::Skip,
+            Some(_) => {}
+        }
+        let drop_blocks: Vec<_> = self
+            .blocks
+            .range(number..)
+            .map(|(_, b)| b.clone())
+            .collect();
+        Plan::Announce(
+            if drop_blocks.is_empty() {
+                new_blocks(vec![block.clone()])
+            } else {
+                BlockChangeNotification {
+                    change_type: CHANGE_FORK,
+                    new_blocks: vec![block.clone()],
+                    drop_blocks,
+                }
+            },
+        )
+    }
+
+    /// Adds a block that was just produced, see [`Self::plan_unannounced`].
+    pub fn track(&mut self, block: &BlockContext) {
+        if let Plan::Announce(n) = self.plan_unannounced(block) {
+            self.apply(&n);
+        }
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = &BlockContext> {
+        self.blocks.values()
+    }
+
     pub fn apply(&mut self, notification: &BlockChangeNotification) {
         for block in &notification.drop_blocks {
             if self.contains(block.block_number, &block.hash) {
@@ -206,6 +261,34 @@ mod tests {
         assert_eq!(chain.plan(&block(9, 9, 8)), Plan::Skip);
         assert!(matches!(chain.plan(&block(11, 11, 10)), Plan::Gap(_)));
         assert!(matches!(chain.plan(&block(10, 10, 9)), Plan::Announce(_)));
+    }
+
+    #[test]
+    fn unannounced_chain_starts_anywhere_and_replaces_branches() {
+        let mut chain = AnnouncedChain::new(0, 100);
+        for b in [block(7, 8, 7), block(8, 9, 8), block(9, 10, 9)] {
+            match chain.plan_unannounced(&b) {
+                Plan::Announce(n) => {
+                    assert_eq!(n, new_blocks(vec![b]));
+                    chain.apply(&n);
+                }
+                other => panic!("unexpected plan {:?}", other),
+            }
+        }
+        assert_eq!(chain.plan_unannounced(&block(8, 9, 8)), Plan::Skip);
+        assert_eq!(chain.plan_unannounced(&block(6, 7, 6)), Plan::Reupload);
+        // its parent is unknown, but it still replaces blocks 8 and 9
+        match chain.plan_unannounced(&block(8, 90, 80)) {
+            Plan::Announce(n) => {
+                assert_eq!(n.drop_blocks, [block(8, 9, 8), block(9, 10, 9)]);
+                chain.apply(&n);
+            }
+            other => panic!("unexpected plan {:?}", other),
+        }
+        assert_eq!(
+            chain.blocks().cloned().collect::<Vec<_>>(),
+            [block(7, 8, 7), block(8, 90, 80)]
+        );
     }
 
     #[test]
