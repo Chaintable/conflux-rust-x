@@ -174,6 +174,23 @@ impl AnnouncedChain {
         )
     }
 
+    /// How many blocks at the front of `blocks` (in production order) are
+    /// superseded: they cannot be placed, but a later block can. Such blocks
+    /// belong to a branch the pivot chain left before their ancestors were
+    /// produced again, e.g. because the pivot chain switched back and forth
+    /// while their epochs were queued for execution; if the branch comes back
+    /// they are produced again. `None` if no block can be placed.
+    pub fn superseded<E>(
+        &self, blocks: impl IntoIterator<Item = Result<BlockContext, E>>,
+    ) -> Result<Option<usize>, E> {
+        for (i, block) in blocks.into_iter().enumerate() {
+            if let Plan::Announce(_) = self.plan(&block?) {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     /// Adds a block that was just produced, see [`Self::plan_unannounced`].
     pub fn track(&mut self, block: &BlockContext) {
         if let Plan::Announce(n) = self.plan_unannounced(block) {
@@ -316,6 +333,35 @@ mod tests {
         assert_eq!(announce(&mut chain, &block(3, 40, 30)), CHANGE_NEW);
         // unknown parent
         assert!(matches!(chain.plan(&block(5, 60, 50)), Plan::Gap(_)));
+    }
+
+    #[test]
+    fn blocks_of_a_left_branch_are_superseded() {
+        // Announced: 1, then 2 of branch B. Branch B was announced up to 6
+        // before, but after a switch to A and back only its block 2 was
+        // produced again; then the pivot chain moved to A for good.
+        let mut chain = AnnouncedChain::new(1, 100);
+        announce(&mut chain, &block(1, 1, 0));
+        announce(&mut chain, &block(2, 12, 1));
+        let spool = [
+            block(7, 17, 16), // B, its parent was dropped by the switch to A
+            block(8, 18, 17), // B
+            block(2, 22, 1),  // A, forks from block 1
+            block(3, 23, 22), // A
+        ];
+        let ok = |blocks: &[BlockContext]| {
+            blocks.iter().cloned().map(Ok::<_, ()>).collect::<Vec<_>>()
+        };
+        assert_eq!(chain.superseded(ok(&spool)), Ok(Some(2)));
+        // Nothing can be placed yet: keep waiting.
+        assert_eq!(chain.superseded(ok(&spool[..2])), Ok(None));
+        // The first block can be placed: nothing is superseded.
+        assert_eq!(chain.superseded(ok(&spool[2..])), Ok(Some(0)));
+        // A block that cannot be read stops the search.
+        assert_eq!(
+            chain.superseded([Ok(spool[0].clone()), Err("read")]),
+            Err("read")
+        );
     }
 
     #[test]
