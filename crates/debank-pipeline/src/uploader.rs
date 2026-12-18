@@ -232,7 +232,7 @@ impl Uploader {
         }
         if planned.is_empty() {
             if let Some(reason) = gap {
-                return Err(format!("cannot announce block: {}", reason));
+                return self.drop_superseded(&draft, reason);
             }
         }
 
@@ -291,6 +291,30 @@ impl Uploader {
             );
         }
         Ok(planned.len())
+    }
+
+    /// Removes the blocks at the front of the spool that cannot be announced
+    /// when a later block can, see [`AnnouncedChain::superseded`]. They were
+    /// never uploaded.
+    fn drop_superseded(
+        &self, chain: &AnnouncedChain, reason: String,
+    ) -> Result<usize, String> {
+        let entries = self.spool.list()?;
+        let blocks = entries
+            .iter()
+            .map(|e| self.spool.read(e).map(|r| BlockContext::from(&r)));
+        let Some(count) = chain.superseded(blocks)? else {
+            return Err(format!("cannot announce block: {}", reason));
+        };
+        for entry in &entries[..count] {
+            warn!(
+                "debank pipeline: dropping block {} {:?}, its branch was \
+                 replaced before it could be announced",
+                entry.number, entry.hash
+            );
+            self.spool.remove(entry)?;
+        }
+        Ok(count)
     }
 
     /// Returns whether the validation object was created. An existing one is
