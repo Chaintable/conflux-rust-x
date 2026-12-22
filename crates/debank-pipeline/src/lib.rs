@@ -64,6 +64,12 @@ impl DebankPipeline {
 
         let produced = match config.upload.clone() {
             Some(upload) => {
+                if upload.is_backup {
+                    info!(
+                        "debank pipeline: backup writer, produced blocks are \
+                         uploaded to S3 if missing but not announced"
+                    );
+                }
                 if upload.kafka.is_none() {
                     warn!(
                         "debank pipeline: no Kafka configured, produced \

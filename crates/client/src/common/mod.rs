@@ -814,6 +814,12 @@ fn debank_pipeline(
             )
         }
     };
+    if raw.debank_pipeline_is_backup && kafka.is_none() {
+        return Err("debank_pipeline_is_backup requires \
+            debank_pipeline_{brokers,topic}, to resume from the blocks the \
+            leader announced"
+            .into());
+    }
     let upload = match (
         &raw.debank_pipeline_region,
         &raw.debank_pipeline_nodex_bucket,
@@ -825,6 +831,7 @@ fn debank_pipeline(
                 nodex_bucket: nodex.clone(),
                 chain_table_bucket: chain_table.clone(),
                 kafka,
+                is_backup: raw.debank_pipeline_is_backup,
             })
         }
         (None, None, None) if kafka.is_none() => None,

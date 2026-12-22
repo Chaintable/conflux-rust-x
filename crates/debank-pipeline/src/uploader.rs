@@ -3,6 +3,12 @@
 //! background-tracer. Without Kafka the blocks are only uploaded.
 //!
 //! Blocks replaced by a fork are marked in their validation objects.
+//!
+//! A backup writer runs next to the leader: it uploads what is missing and
+//! never announces. Its pivot chain may differ from the leader's for a while,
+//! so it doesn't decide which block of a height is canonical: it creates
+//! validation objects marked as forks, and the leader clears the mark of the
+//! blocks it announces.
 
 use crate::{
     chain::{
@@ -42,6 +48,9 @@ pub struct UploadConfig {
     pub nodex_bucket: String,
     pub chain_table_bucket: String,
     pub kafka: Option<KafkaConfig>,
+    /// Upload without announcing, next to the leader. Needs `kafka` to resume
+    /// from the blocks the leader announced.
+    pub is_backup: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +63,7 @@ pub struct Uploader {
     spool: Arc<Spool>,
     chain: Arc<Mutex<AnnouncedChain>>,
     s3: S3Client,
+    /// None if nothing is announced: on a backup, or without Kafka.
     producer: Option<FutureProducer>,
     config: UploadConfig,
     /// `<chain_id>` or `<chain_id>/<version>`.
@@ -70,7 +80,7 @@ impl Uploader {
             .load()
             .await;
         let producer = match &config.kafka {
-            Some(kafka) => Some(
+            Some(kafka) if !config.is_backup => Some(
                 ClientConfig::new()
                     .set("bootstrap.servers", &kafka.brokers)
                     .set("message.timeout.ms", "10000")
@@ -79,7 +89,7 @@ impl Uploader {
                     .create::<FutureProducer>()
                     .map_err(|e| format!("create kafka producer: {}", e))?,
             ),
-            None => None,
+            _ => None,
         };
         Ok(Self {
             spool,
@@ -92,7 +102,7 @@ impl Uploader {
     }
 
     /// Restores the canonical chain from the last Kafka messages, or from the
-    /// local file if nothing is announced.
+    /// local file without Kafka.
     pub fn resume(&self, max_messages: i64) -> Result<(), String> {
         let Some(kafka) = &self.config.kafka else {
             return self.load_chain();
@@ -254,16 +264,20 @@ impl Uploader {
         .filter(|(stored, _)| !stored)
         .map(|(_, record)| record.hash)
         .collect();
-        futures::future::join_all(
-            fork_marks(&notifications)
-                .into_iter()
-                // A validation object that was just created is not a fork.
-                .filter(|((_, hash), fork)| *fork || existing.contains(hash))
-                .map(|((number, hash), fork)| {
-                    self.mark_fork(number, hash, fork)
-                }),
-        )
-        .await;
+        if !self.config.is_backup {
+            futures::future::join_all(
+                fork_marks(&notifications)
+                    .into_iter()
+                    // A validation object that was just created is not a fork.
+                    .filter(|((_, hash), fork)| {
+                        *fork || existing.contains(hash)
+                    })
+                    .map(|((number, hash), fork)| {
+                        self.mark_fork(number, hash, fork)
+                    }),
+            )
+            .await;
+        }
 
         for notification in &notifications {
             if let Some(producer) = &self.producer {
@@ -271,7 +285,7 @@ impl Uploader {
             }
             self.chain.lock().apply(notification);
         }
-        if self.producer.is_none() && !notifications.is_empty() {
+        if self.config.kafka.is_none() && !notifications.is_empty() {
             self.save_chain()?;
         }
         for (entry, _, _) in &planned {
@@ -321,24 +335,30 @@ impl Uploader {
     /// kept, since it may have been marked as a fork.
     async fn upload(&self, record: &SpoolRecord, with_diff: bool) -> bool {
         let id = format!("{:?}", record.hash);
+        // The objects of the leader win.
+        let (validation, condition) = if self.config.is_backup {
+            (as_fork(&record.validation), PutIf::Absent)
+        } else {
+            (record.validation.clone(), PutIf::Always)
+        };
         let mut puts = vec![
             self.put(
                 &self.config.chain_table_bucket,
                 self.validation_key(record.number, &record.hash),
-                &record.validation,
+                &validation,
                 PutIf::Absent,
             ),
             self.put(
                 &self.config.chain_table_bucket,
                 format!("{}/{}", self.prefix, id),
                 &record.block_file,
-                PutIf::Always,
+                condition.clone(),
             ),
             self.put(
                 &self.config.nodex_bucket,
                 format!("{}/{}/block", self.prefix, id),
                 &record.header,
-                PutIf::Always,
+                condition.clone(),
             ),
         ];
         if with_diff {
@@ -346,7 +366,7 @@ impl Uploader {
                 &self.config.nodex_bucket,
                 format!("{}/{:?}/stateDiff", self.prefix, record.state_root),
                 &record.state_diff,
-                PutIf::Always,
+                condition,
             ));
         }
         futures::future::join_all(puts).await[0]
@@ -478,6 +498,7 @@ impl Uploader {
     }
 }
 
+#[derive(Clone)]
 enum PutIf {
     Always,
     Absent,
@@ -513,6 +534,13 @@ fn fork_marks(
         }
     }
     marks
+}
+
+/// The gzipped validation object a backup uploads, see the module docs.
+fn as_fork(validation: &[u8]) -> Vec<u8> {
+    with_fork_mark(validation, true)
+        .expect("produced by this node")
+        .unwrap_or_else(|| validation.to_vec())
 }
 
 /// The gzipped validation object with the mark, or none if it is set already.
@@ -603,6 +631,16 @@ mod tests {
             .map(|((number, hash), fork)| (number, hash.0[0], fork))
             .collect();
         assert_eq!(marks, [(1, 1, false), (2, 2, false), (2, 3, true)]);
+    }
+
+    #[test]
+    fn backup_uploads_validations_as_forks() {
+        let json = br#"{"validation_hash":854763,"is_fork":false,"txs_count":1,"events_count":2,"traces_count":3,"error_events_count":4,"error_traces_count":5,"storage_contracts_count":6}"#;
+        let marked = as_fork(&gzip(json));
+        // the leader clears the mark when it announces the block
+        assert_eq!(as_fork(&marked), marked);
+        let cleared = with_fork_mark(&marked, false).unwrap().unwrap();
+        assert_eq!(gunzip(&cleared).unwrap(), json);
     }
 
     #[test]
