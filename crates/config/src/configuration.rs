@@ -413,6 +413,10 @@ build_config! {
         (debank_pipeline_chain_table_bucket, (Option<String>), None)
         (debank_pipeline_brokers, (Option<String>), None)
         (debank_pipeline_topic, (Option<String>), None)
+        // Run next to the leader: upload what is missing on S3, but don't
+        // announce it on Kafka. Exactly one writer of a topic may have this
+        // off.
+        (debank_pipeline_is_backup, (bool), false)
         (debank_pipeline_max_fork_depth, (u64), 1024)
         (check_status_genesis, (bool), true)
         (packing_gas_limit_block_count, (u64), 10)
