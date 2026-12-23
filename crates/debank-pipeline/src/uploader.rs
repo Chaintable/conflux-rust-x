@@ -21,7 +21,10 @@ use cfx_rpc_eth_types::debank::BlockValidation;
 use cfx_types::H256;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use log::{error, info, warn};
-use metrics::{Counter, CounterUsize, Gauge, GaugeUsize, DEFAULT_REGISTRY};
+use metrics::{
+    Counter, CounterUsize, ExpDecaySample, Gauge, GaugeUsize, Histogram, Info,
+    Metric, DEFAULT_REGISTRY,
+};
 use parking_lot::Mutex;
 use rdkafka::{
     consumer::{BaseConsumer, Consumer},
@@ -31,9 +34,10 @@ use rdkafka::{
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
+    future::Future,
     io::{ErrorKind, Read, Write},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Blocks uploaded concurrently before they are announced.
@@ -60,38 +64,75 @@ pub struct KafkaConfig {
     pub topic: String,
 }
 
-/// Metrics with the names of the Go pipeline, which the alerts of the writers
-/// of all chains are based on.
+/// Metrics with the names of the Go pipeline and geth, which the alerts and the
+/// dashboard of the writers of all chains are based on.
 struct UploadMetrics {
+    /// Number of the block of `block_time`.
+    head_block: Arc<GaugeUsize>,
     /// Timestamp of the last announced block, or uploaded on a node that
     /// doesn't announce.
     block_time: Arc<GaugeUsize>,
     s3_upload_retry: Arc<CounterUsize>,
+    // Durations in nanoseconds, including retries.
+    validation_upload: Arc<ExpDecaySample>,
+    block_file_upload: Arc<ExpDecaySample>,
+    header_upload: Arc<ExpDecaySample>,
+    state_diff_upload: Arc<ExpDecaySample>,
+    block_push: Arc<ExpDecaySample>,
 }
 
 impl UploadMetrics {
-    /// Adds them to the registry directly: `GaugeUsize::register` returns a
-    /// no-op until the metrics are enabled, which the node does later.
-    fn register() -> Self {
-        let metrics = Self {
-            block_time: Default::default(),
-            s3_upload_retry: Default::default(),
-        };
-        let mut registry = DEFAULT_REGISTRY.write();
-        registry
-            .register("pipeline_block_time".into(), metrics.block_time.clone());
-        registry.register(
-            "pipeline_s3_upload_retry".into(),
-            metrics.s3_upload_retry.clone(),
-        );
-        metrics
+    fn register(is_backup: bool) -> Self {
+        if !is_backup {
+            // The dashboard lists the nodes with this role.
+            register_metric("pipeline_node_info", Info::new("role", "writer"));
+        }
+        let timer =
+            |name| register_metric(name, ExpDecaySample::new(0.015, 1024));
+        Self {
+            head_block: register_metric(
+                "chain_head_block",
+                GaugeUsize::default(),
+            ),
+            block_time: register_metric(
+                "pipeline_block_time",
+                GaugeUsize::default(),
+            ),
+            s3_upload_retry: register_metric(
+                "pipeline_s3_upload_retry",
+                CounterUsize::default(),
+            ),
+            validation_upload: timer("pipeline_block_file_validation"),
+            block_file_upload: timer("pipeline_block_file_upload"),
+            header_upload: timer("pipeline_block_header_upload"),
+            state_diff_upload: timer("pipeline_state_diff_upload"),
+            block_push: timer("pipeline_block_push"),
+        }
     }
 
     fn set_head(&self, chain: &AnnouncedChain) {
         if let Some(head) = chain.head() {
+            self.head_block.update(head.block_number as usize);
             self.block_time.update(head.timestamp as usize);
         }
     }
+}
+
+/// Adds a metric to the registry directly: `GaugeUsize::register` and the like
+/// return a no-op until the metrics are enabled, which the node does later.
+fn register_metric<M: Metric + 'static>(name: &str, metric: M) -> Arc<M> {
+    let metric = Arc::new(metric);
+    DEFAULT_REGISTRY
+        .write()
+        .register(name.into(), metric.clone());
+    metric
+}
+
+async fn timed<T>(timer: &ExpDecaySample, work: impl Future<Output = T>) -> T {
+    let start = Instant::now();
+    let result = work.await;
+    timer.update_since(start);
+    result
 }
 
 pub struct Uploader {
@@ -127,6 +168,7 @@ impl Uploader {
             ),
             _ => None,
         };
+        let metrics = UploadMetrics::register(config.is_backup);
         Ok(Self {
             spool,
             chain,
@@ -134,7 +176,7 @@ impl Uploader {
             producer,
             config,
             prefix,
-            metrics: UploadMetrics::register(),
+            metrics,
         })
     }
 
@@ -324,7 +366,11 @@ impl Uploader {
 
         for notification in &notifications {
             if let Some(producer) = &self.producer {
-                self.announce(producer, notification).await;
+                timed(
+                    &self.metrics.block_push,
+                    self.announce(producer, notification),
+                )
+                .await;
             }
             let mut chain = self.chain.lock();
             chain.apply(notification);
@@ -386,32 +432,48 @@ impl Uploader {
         } else {
             (record.validation.clone(), PutIf::Always)
         };
+        let metrics = &self.metrics;
         let mut puts = vec![
-            self.put(
-                &self.config.chain_table_bucket,
-                self.validation_key(record.number, &record.hash),
-                &validation,
-                PutIf::Absent,
+            timed(
+                &metrics.validation_upload,
+                self.put(
+                    &self.config.chain_table_bucket,
+                    self.validation_key(record.number, &record.hash),
+                    &validation,
+                    PutIf::Absent,
+                ),
             ),
-            self.put(
-                &self.config.chain_table_bucket,
-                format!("{}/{}", self.prefix, id),
-                &record.block_file,
-                condition.clone(),
+            timed(
+                &metrics.block_file_upload,
+                self.put(
+                    &self.config.chain_table_bucket,
+                    format!("{}/{}", self.prefix, id),
+                    &record.block_file,
+                    condition.clone(),
+                ),
             ),
-            self.put(
-                &self.config.nodex_bucket,
-                format!("{}/{}/block", self.prefix, id),
-                &record.header,
-                condition.clone(),
+            timed(
+                &metrics.header_upload,
+                self.put(
+                    &self.config.nodex_bucket,
+                    format!("{}/{}/block", self.prefix, id),
+                    &record.header,
+                    condition.clone(),
+                ),
             ),
         ];
         if with_diff {
-            puts.push(self.put(
-                &self.config.nodex_bucket,
-                format!("{}/{:?}/stateDiff", self.prefix, record.state_root),
-                &record.state_diff,
-                condition,
+            puts.push(timed(
+                &metrics.state_diff_upload,
+                self.put(
+                    &self.config.nodex_bucket,
+                    format!(
+                        "{}/{:?}/stateDiff",
+                        self.prefix, record.state_root
+                    ),
+                    &record.state_diff,
+                    condition,
+                ),
             ));
         }
         futures::future::join_all(puts).await[0]
@@ -639,7 +701,7 @@ mod tests {
     #[test]
     fn metrics_are_registered_before_they_are_enabled() {
         assert!(!metrics::is_enabled());
-        let metrics = UploadMetrics::register();
+        let metrics = UploadMetrics::register(false);
         let mut chain = AnnouncedChain::new(0, 100);
         metrics.set_head(&chain);
         chain.track(&BlockContext {
@@ -648,10 +710,14 @@ mod tests {
         });
         metrics.set_head(&chain);
         metrics.s3_upload_retry.inc(2);
+        metrics.block_push.update(5);
 
         let registry = DEFAULT_REGISTRY.read();
         let value = |name| registry.get_all()[name].get_value();
+        assert_eq!(value("chain_head_block"), "1");
         assert_eq!(value("pipeline_block_time"), "1798008154");
+        assert_eq!(value("pipeline_node_info"), "role=writer");
+        assert!(value("pipeline_block_push").contains("p50: 5,"));
         assert_eq!(value("pipeline_s3_upload_retry"), "2");
     }
 

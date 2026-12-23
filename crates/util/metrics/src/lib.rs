@@ -6,6 +6,7 @@ mod counter;
 mod ewma;
 mod gauge;
 mod histogram;
+mod info;
 mod lock;
 mod meter;
 mod metrics;
@@ -19,7 +20,8 @@ mod timer;
 pub use self::{
     counter::{Counter, CounterUsize},
     gauge::{Gauge, GaugeUsize},
-    histogram::{Histogram, Sample},
+    histogram::{ExpDecaySample, Histogram, Sample},
+    info::Info,
     lock::{Lock, MutexExtensions, RwLockExtensions},
     meter::{register_meter, register_meter_with_group, Meter, MeterTimer},
     metrics::{initialize, is_enabled, stop, Metric, MetricsConfiguration},

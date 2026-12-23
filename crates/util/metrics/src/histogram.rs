@@ -240,14 +240,14 @@ struct ExpDecaySampleData {
 /// Decay Model for Streaming Systems".
 ///
 /// <http://dimacs.rutgers.edu/~graham/pubs/papers/fwddecay.pdf>
-struct ExpDecaySample {
+pub struct ExpDecaySample {
     alpha: f64,
     reservoir_size: usize,
     data: RwLock<ExpDecaySampleData>,
 }
 
 impl ExpDecaySample {
-    fn new(alpha: f64, reservoir_size: usize) -> Self {
+    pub fn new(alpha: f64, reservoir_size: usize) -> Self {
         let now = Instant::now();
         ExpDecaySample {
             alpha,
