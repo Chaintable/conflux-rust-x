@@ -21,6 +21,7 @@ use cfx_rpc_eth_types::debank::BlockValidation;
 use cfx_types::H256;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use log::{error, info, warn};
+use metrics::{Counter, CounterUsize, Gauge, GaugeUsize, DEFAULT_REGISTRY};
 use parking_lot::Mutex;
 use rdkafka::{
     consumer::{BaseConsumer, Consumer},
@@ -59,6 +60,40 @@ pub struct KafkaConfig {
     pub topic: String,
 }
 
+/// Metrics with the names of the Go pipeline, which the alerts of the writers
+/// of all chains are based on.
+struct UploadMetrics {
+    /// Timestamp of the last announced block, or uploaded on a node that
+    /// doesn't announce.
+    block_time: Arc<GaugeUsize>,
+    s3_upload_retry: Arc<CounterUsize>,
+}
+
+impl UploadMetrics {
+    /// Adds them to the registry directly: `GaugeUsize::register` returns a
+    /// no-op until the metrics are enabled, which the node does later.
+    fn register() -> Self {
+        let metrics = Self {
+            block_time: Default::default(),
+            s3_upload_retry: Default::default(),
+        };
+        let mut registry = DEFAULT_REGISTRY.write();
+        registry
+            .register("pipeline_block_time".into(), metrics.block_time.clone());
+        registry.register(
+            "pipeline_s3_upload_retry".into(),
+            metrics.s3_upload_retry.clone(),
+        );
+        metrics
+    }
+
+    fn set_head(&self, chain: &AnnouncedChain) {
+        if let Some(head) = chain.head() {
+            self.block_time.update(head.timestamp as usize);
+        }
+    }
+}
+
 pub struct Uploader {
     spool: Arc<Spool>,
     chain: Arc<Mutex<AnnouncedChain>>,
@@ -68,6 +103,7 @@ pub struct Uploader {
     config: UploadConfig,
     /// `<chain_id>` or `<chain_id>/<version>`.
     prefix: String,
+    metrics: UploadMetrics,
 }
 
 impl Uploader {
@@ -98,12 +134,19 @@ impl Uploader {
             producer,
             config,
             prefix,
+            metrics: UploadMetrics::register(),
         })
     }
 
     /// Restores the canonical chain from the last Kafka messages, or from the
     /// local file without Kafka.
     pub fn resume(&self, max_messages: i64) -> Result<(), String> {
+        self.restore_chain(max_messages)?;
+        self.metrics.set_head(&self.chain.lock());
+        Ok(())
+    }
+
+    fn restore_chain(&self, max_messages: i64) -> Result<(), String> {
         let Some(kafka) = &self.config.kafka else {
             return self.load_chain();
         };
@@ -283,7 +326,9 @@ impl Uploader {
             if let Some(producer) = &self.producer {
                 self.announce(producer, notification).await;
             }
-            self.chain.lock().apply(notification);
+            let mut chain = self.chain.lock();
+            chain.apply(notification);
+            self.metrics.set_head(&chain);
         }
         if self.config.kafka.is_none() && !notifications.is_empty() {
             self.save_chain()?;
@@ -467,6 +512,7 @@ impl Uploader {
                         "debank pipeline: put s3://{}/{} failed, retrying: {:?}",
                         bucket, key, e
                     );
+                    self.metrics.s3_upload_retry.inc(1);
                     tokio::time::sleep(RETRY_DELAY).await;
                 }
             }
@@ -588,6 +634,25 @@ mod tests {
             validation: vec![],
             state_diff: vec![id],
         }
+    }
+
+    #[test]
+    fn metrics_are_registered_before_they_are_enabled() {
+        assert!(!metrics::is_enabled());
+        let metrics = UploadMetrics::register();
+        let mut chain = AnnouncedChain::new(0, 100);
+        metrics.set_head(&chain);
+        chain.track(&BlockContext {
+            timestamp: 1_798_008_154,
+            ..BlockContext::from(&record(1, 1, 0, 10))
+        });
+        metrics.set_head(&chain);
+        metrics.s3_upload_retry.inc(2);
+
+        let registry = DEFAULT_REGISTRY.read();
+        let value = |name| registry.get_all()[name].get_value();
+        assert_eq!(value("pipeline_block_time"), "1798008154");
+        assert_eq!(value("pipeline_s3_upload_retry"), "2");
     }
 
     #[test]

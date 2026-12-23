@@ -20,6 +20,7 @@ cfxcore = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
+metrics = { workspace = true }
 parking_lot = { workspace = true }
 rdkafka = { workspace = true }
 rlp = { workspace = true }
