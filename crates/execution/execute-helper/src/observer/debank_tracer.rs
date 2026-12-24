@@ -176,7 +176,8 @@ impl CallTracer for DebankTracer {
             value: params.value.value(),
             gas: params.gas,
             gas_used: U256::zero(),
-            input: params.data.clone().unwrap_or_default(),
+            // The init code is the code being executed, `data` is not set.
+            input: params.code.as_deref().cloned().unwrap_or_default(),
             output: vec![],
             error: None,
             self_storage_change: false,
@@ -305,5 +306,48 @@ fn vm_error_message(err: &cfx_vm_types::Error) -> String {
         CreateInitCodeSizeLimit => "max initcode size exceeded".to_string(),
         NonceOverflow(_) => "nonce uint64 overflow".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfx_vm_types::{ActionValue, ParamsType};
+    use std::sync::Arc;
+
+    fn create_params(create_type: CreateType, init: &[u8]) -> ActionParams {
+        // The same fields as the executor sets for a contract creation.
+        ActionParams {
+            space: Space::Ethereum,
+            code_address: Address::repeat_byte(1),
+            code_hash: H256::zero(),
+            address: Address::repeat_byte(1),
+            sender: Address::repeat_byte(2),
+            original_sender: Address::repeat_byte(2),
+            storage_owner: Address::repeat_byte(2),
+            gas: U256::from(100),
+            gas_price: U256::zero(),
+            value: ActionValue::Transfer(U256::zero()),
+            code: Some(Arc::new(init.to_vec())),
+            data: None,
+            call_type: CallType::None,
+            create_type,
+            params_type: ParamsType::Embedded,
+        }
+    }
+
+    #[test]
+    fn create_frames_report_the_init_code() {
+        let mut tracer = DebankTracer::default();
+        tracer.record_create(&create_params(CreateType::CREATE, &[1, 2, 3]));
+        tracer.record_create(&create_params(CreateType::CREATE2, &[4, 5]));
+        // The input is kept if the creation fails.
+        let failed = Err(cfx_vm_types::Error::OutOfGas);
+        tracer.record_create_result(&failed);
+        tracer.record_create_result(&failed);
+
+        let root = tracer.root.unwrap();
+        assert_eq!(root.input, vec![1, 2, 3]);
+        assert_eq!(root.calls().next().unwrap().input, vec![4, 5]);
     }
 }
